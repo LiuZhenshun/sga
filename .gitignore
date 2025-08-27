@@ -1,0 +1,4 @@
+ckpt_sga/
+__pycache__/
+*.pth
+.vscode/
