@@ -398,7 +398,7 @@ class SlotAttention(nn.Module):
     
 
 class AdaSlotAttention(nn.Module):
-    def __init__(self, num_slots, dim, iters = 3, eps = 1e-8, hidden_dim = 128):
+    def __init__(self, num_slots, dim, selection_network, iters = 3, eps = 1e-8, hidden_dim = 128):
         super().__init__()
         self.dim = dim
         self.num_slots = num_slots
@@ -415,7 +415,7 @@ class AdaSlotAttention(nn.Module):
         self.to_k = nn.Linear(dim, dim)
         self.to_v = nn.Linear(dim, dim)
 
-        self.selection = nn.Linear(dim, 2)
+        self.selection = selection_network
 
         self.gru = nn.GRUCell(dim, dim)
 
@@ -465,10 +465,20 @@ class AdaSlotAttention(nn.Module):
             slots = slots + self.mlp(self.norm_pre_ff(slots))
         
         # adaptive slot number using gumbel softmax
-        selection = self.selection(slots).softmax(dim=1)
-        mask = F.gumbel_softmax(selection, tau=0.5, hard=True, dim=1)[:,:,1].unsqueeze(-1)
+        selection = self.selection(slots) # (B, num_slots, dim) -> (B, num_slots, 2)
+        mask = F.gumbel_softmax(selection, tau=0.5, hard=True, dim=-1)
+        # Ensure at least one slot is selected per batch by forcing the slot with highest selection score to be selected
+        # mask: (B, num_slots, 2)
+        # Find the slot with the highest selection score for each batch
+        selection_scores = selection[..., 0]  # (B, num_slots)
+        max_indices = selection_scores.argmax(dim=1)  # (B,)
+        # Set all slots to their gumbel selection
+        mask = mask[:, :, 0].unsqueeze(-1)  # (B, num_slots, 1)
+        # Force the slot with the highest selection score to be selected
+        for b in range(mask.size(0)):
+            mask[b, max_indices[b], 0] = 1.0
         slots = slots * mask
-        return slots
+        return slots, mask[..., 0]
 
 
 class CrossAttention(nn.Module):

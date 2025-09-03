@@ -15,7 +15,7 @@ from dataset.CramedDataset import CramedDataset
 from dataset.dataset import AVDataset
 from models.basic_model import AVClassifier
 from models.unimodels import ImageFeatureExtractor, AudioFeatureExtractor
-from models.loss import sga_loss
+from models.loss import sga_loss, ada_sga_loss
 from utils.utils import setup_seed, weight_init
 
 
@@ -23,14 +23,12 @@ def get_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', default='CREMAD', type=str,
                         help='VGGSound, KineticSound, CREMAD, AVE')
-    parser.add_argument('--modulation', default='Normal', type=str,
-                        choices=['Normal', 'OGM', 'OGM_GE'])
-    parser.add_argument('--fusion_method', default='concat', type=str,
-                        choices=['sum', 'concat', 'gated', 'film'])
+
     parser.add_argument('--fps', default=1, type=int)
     parser.add_argument('--use_video_frames', default=3, type=int)
     parser.add_argument('--audio_path', default='D:/datasets/crema-d-mirror/AudioWAV', type=str)
     parser.add_argument('--visual_path', default='D:/datasets/crema-d-mirror/', type=str)
+    parser.add_argument('--slot', default='ada', type=str, choices=['ada', 'fixed'])
     parser.add_argument('--method', default='sga', type=str)
 
     parser.add_argument('--batch_size', default=32, type=int)
@@ -45,7 +43,8 @@ def get_arguments():
     parser.add_argument('--modulation_ends', default=50, type=int, help='where modulation ends')
     parser.add_argument('--alpha', default=0.5, type=float, help='alpha in OGM-GE')
 
-    parser.add_argument('--ckpt_path', default="./ckpt_sga", type=str, help='path to save trained models')
+    parser.add_argument('--ckpt_path', default="./ckpt_sga", type=str, help='path to load trained models')
+    parser.add_argument('--output', default="./ckpt_sga", type=str, help='path to save trained models')
     parser.add_argument('--mode', default="train", type=str, help='turn on train mode')
 
     parser.add_argument('--use_tensorboard', default=False, type=bool, help='whether to visualize')
@@ -57,11 +56,8 @@ def get_arguments():
     return parser.parse_args()
 
 
-def train_epoch(args, epoch, model, device, dataloader, optimizer, scheduler, image_extractor=None, audio_extractor=None, writer=None):
+def train_epoch(args, epoch, model, device, dataloader, optimizer, scheduler, writer=None):
     criterion = nn.CrossEntropyLoss()
-    softmax = nn.Softmax(dim=1)
-    relu = nn.ReLU(inplace=True)
-    tanh = nn.Tanh()
 
     model.train()
     print("Start training ... ")
@@ -72,7 +68,6 @@ def train_epoch(args, epoch, model, device, dataloader, optimizer, scheduler, im
 
     for step, (spec, image, sample, label) in  enumerate(tqdm.tqdm(dataloader)):
 
-        #pdb.set_trace()
         spec = spec.to(device)
         image = image.to(device)
         label = label.to(device)
@@ -80,18 +75,13 @@ def train_epoch(args, epoch, model, device, dataloader, optimizer, scheduler, im
 
         optimizer.zero_grad()
 
-        # TODO: make it simpler and easier to extend
         out, slots_m, slots_v, slots_a, out_a, out_v = model(sample, spec.unsqueeze(1).float(), image.float())
         
-        # loss_con = 0
         if args.method == "sga":
-            # image_feats = [extractor(image.squeeze(2)) for extractor in image_extractor]
-            # audio_feats = [extractor(sample) for extractor in audio_extractor]
-            # for image_feat in image_feats:
-            #     loss_con = loss_con + contrastive_loss(codebook_v, image_feat, 0.5)
-            # for audio_feat in audio_feats:
-            #     loss_con = loss_con + contrastive_loss(codebook_a, audio_feat, 0.5)
-            loss_con = sga_loss(slots_m, slots_v, slots_a)
+            if args.slot == "ada":
+                loss_con = ada_sga_loss(slots_m, slots_v, slots_a)
+            else:
+                loss_con = sga_loss(slots_m, slots_v, slots_a)
         else:
             loss_con = 0
 
@@ -101,59 +91,6 @@ def train_epoch(args, epoch, model, device, dataloader, optimizer, scheduler, im
         loss_a = criterion(out_a, label)
         loss = loss_con + loss_v + loss_a +loss
         loss.backward()
-
-        if args.modulation == 'Normal':
-            # no modulation, regular optimization
-            pass
-        else:
-            # Modulation starts here !
-            score_v = sum([softmax(out_v)[i][label[i]] for i in range(out_v.size(0))])
-            score_a = sum([softmax(out_a)[i][label[i]] for i in range(out_a.size(0))])
-
-            ratio_v = score_v / score_a
-            ratio_a = 1 / ratio_v
-
-            """
-            Below is the Eq.(10) in our CVPR paper:
-                    1 - tanh(alpha * rho_t_u), if rho_t_u > 1
-            k_t_u =
-                    1,                         else
-            coeff_u is k_t_u, where t means iteration steps and u is modality indicator, either a or v.
-            """
-
-            if ratio_v > 1:
-                coeff_v = 1 - tanh(args.alpha * relu(ratio_v))
-                coeff_a = 1
-            else:
-                coeff_a = 1 - tanh(args.alpha * relu(ratio_a))
-                coeff_v = 1
-
-            if args.use_tensorboard:
-                iteration = epoch * len(dataloader) + step
-                writer.add_scalar('data/ratio v', ratio_v, iteration)
-                writer.add_scalar('data/coefficient v', coeff_v, iteration)
-                writer.add_scalar('data/coefficient a', coeff_a, iteration)
-
-            if args.modulation_starts <= epoch <= args.modulation_ends: # bug fixed
-                for name, parms in model.named_parameters():
-                    layer = str(name).split('.')[1]
-
-                    if 'audio' in layer and len(parms.grad.size()) == 4:
-                        if args.modulation == 'OGM_GE':  # bug fixed
-                            parms.grad = parms.grad * coeff_a + \
-                                         torch.zeros_like(parms.grad).normal_(0, parms.grad.std().item() + 1e-8)
-                        elif args.modulation == 'OGM':
-                            parms.grad *= coeff_a
-
-                    if 'visual' in layer and len(parms.grad.size()) == 4:
-                        if args.modulation == 'OGM_GE':  # bug fixed
-                            parms.grad = parms.grad * coeff_v + \
-                                         torch.zeros_like(parms.grad).normal_(0, parms.grad.std().item() + 1e-8)
-                        elif args.modulation == 'OGM':
-                            parms.grad *= coeff_v
-            else:
-                pass
-
         optimizer.step()
 
         _loss += loss.item()
@@ -194,7 +131,6 @@ def valid(args, model, device, dataloader):
             label = label.to(device)
             sample = sample.to(device)
 
-            # a, v, out, _, _ = model(spec.unsqueeze(1).float(), image.float())
             out, slots_m, slots_v, slots_a, out_a, out_v  = model(sample, spec.unsqueeze(1).float(), image.float())
 
             prediction = softmax(out)
@@ -272,7 +208,6 @@ def main():
                 writer_path = os.path.join(args.tensorboard_path, args.dataset)
                 if not os.path.exists(writer_path):
                     os.mkdir(writer_path)
-                log_name = '{}_{}'.format(args.fusion_method, args.modulation)
                 writer = SummaryWriter(os.path.join(writer_path, log_name))
 
                 batch_loss, batch_loss_a, batch_loss_v = train_epoch(args, epoch, model, device,
@@ -295,8 +230,8 @@ def main():
             if acc > best_acc:
                 best_acc = float(acc)
 
-                if not os.path.exists(args.ckpt_path):
-                    os.mkdir(args.ckpt_path)
+                if not os.path.exists(args.output):
+                    os.mkdir(args.output)
 
                 model_name = 'best_model_of_dataset_{}_{}_alpha_{}_' \
                              'optimizer_{}_modulate_starts_{}_ends_{}_' \
@@ -309,43 +244,40 @@ def main():
                                                           epoch, acc)
 
                 saved_dict = {'saved_epoch': epoch,
-                              'modulation': args.modulation,
                               'alpha': args.alpha,
-                              'fusion': args.fusion_method,
                               'acc': acc,
                               'model': model.state_dict(),
                               'optimizer': optimizer.state_dict(),
                               'scheduler': scheduler.state_dict()}
 
-                save_dir = os.path.join(args.ckpt_path, model_name)
+                save_dir = os.path.join(args.output, model_name)
 
                 torch.save(saved_dict, save_dir)
-                print('The best model has been saved at {}.'.format(save_dir))
-                print("Loss: {:.3f}, Acc: {:.3f}".format(batch_loss, acc))
-                print("Audio Acc: {:.3f}， Visual Acc: {:.3f} ".format(acc_a, acc_v))
+                
+                with open(os.path.join(args.output, "training_log.txt"), "a") as f:
+                    f.write('The best model has been saved at {}.\n'.format(save_dir))
+                    f.write("Loss: {:.3f}, Acc: {:.3f}\n".format(batch_loss, acc))
+                    f.write("Audio Acc: {:.3f}, Visual Acc: {:.3f} \n".format(acc_a, acc_v))
             else:
-                print("Loss: {:.3f}, Acc: {:.3f}, Best Acc: {:.3f}".format(batch_loss, acc, best_acc))
-                print("Audio Acc: {:.3f}， Visual Acc: {:.3f} ".format(acc_a, acc_v))
+                with open(os.path.join(args.output, "training_log.txt"), "a") as f:
+                    f.write("Loss: {:.3f}, Acc: {:.3f}, Best Acc: {:.3f}\n".format(batch_loss, acc, best_acc))
+                    f.write("Audio Acc: {:.3f}, Visual Acc: {:.3f} \n".format(acc_a, acc_v))
 
     else:
-        # first load trained model
         loaded_dict = torch.load(args.ckpt_path)
-        # epoch = loaded_dict['saved_epoch']
-        modulation = loaded_dict['modulation']
-        # alpha = loaded_dict['alpha']
-        fusion = loaded_dict['fusion']
         state_dict = loaded_dict['model']
-        # optimizer_dict = loaded_dict['optimizer']
-        # scheduler = loaded_dict['scheduler']
+        optimizer = loaded_dict['optimizer']
+        scheduler = loaded_dict['scheduler']
 
-        assert modulation == args.modulation, 'inconsistency between modulation method of loaded model and args !'
-        assert fusion == args.fusion_method, 'inconsistency between fusion method of loaded model and args !'
-
-        model = model.load_state_dict(state_dict)
+        model.load_state_dict(state_dict)
         print('Trained model loaded!')
 
-        acc = valid(args, model, device, test_dataloader)
-        print('Accuracy: {}'.format(acc))
+        # batch_loss, batch_loss_a, batch_loss_v = train_epoch(args, 0, model, device,
+        #                                                              train_dataloader, optimizer, scheduler)
+
+       
+        acc, acc_a, acc_v  = valid(args, model, device, test_dataloader)
+        print('Valid Accuracy: {}'.format(acc))
 
 
 if __name__ == "__main__":

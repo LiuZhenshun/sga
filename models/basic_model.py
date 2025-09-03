@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from .backbone import resnet18, SlotAttention
+from .backbone import resnet18, SlotAttention, AdaSlotAttention
 from models.unimodels import ImageFeatureExtractor, AudioFeatureExtractor
 
 
@@ -42,9 +42,19 @@ class AVClassifier(nn.Module):
                         param.requires_grad = False
 
             # slot attention
-            self.decoder = SlotAttention(num_slots=20, dim=512, hidden_dim=512,)
-            self.decoder_a = nn.ModuleList([SlotAttention(num_slots=20, dim=512, hidden_dim=512,) for i in range(len(aename))])
-            self.decoder_v = nn.ModuleList([SlotAttention(num_slots=20, dim=512, hidden_dim=512,) for i in range(len(iename))])
+            if args.slot == "ada":
+                selection = nn.Sequential(
+                    nn.Linear(512, 512),
+                    nn.ReLU(inplace=True),
+                    nn.Linear(512, 2)
+                )
+                self.decoder = AdaSlotAttention(num_slots=20, dim=512, selection_network=selection, hidden_dim=512,)
+                self.decoder_a = nn.ModuleList([AdaSlotAttention(num_slots=10, dim=512, selection_network=selection, hidden_dim=512,) for i in range(len(aename))])
+                self.decoder_v = nn.ModuleList([AdaSlotAttention(num_slots=10, dim=512, selection_network=selection, hidden_dim=512,) for i in range(len(iename))])
+            else:
+                self.decoder = SlotAttention(num_slots=20, dim=512, hidden_dim=512,)
+                self.decoder_a = nn.ModuleList([SlotAttention(num_slots=20, dim=512, hidden_dim=512,) for i in range(len(aename))])
+                self.decoder_v = nn.ModuleList([SlotAttention(num_slots=20, dim=512, hidden_dim=512,) for i in range(len(iename))])
 
         self.audio_net = resnet18(modality='audio')
         self.visual_net = resnet18(modality='visual')

@@ -67,3 +67,90 @@ def slots_selection(cosine_sim):
     mask[:, diagonal_indices] = False
     group_0 = cosine_sim[mask]
     return group_0
+
+
+
+# ada_slot loss:
+def _active_mask(x, eps=0.0):
+    # x: [B, N, D]
+    # returns mask: [B, N] True for non-zero slots
+    # If masked slots are exactly zeros, eps=0 is fine; if tiny noise exists, raise eps a bit.
+    return (x.abs().sum(dim=-1) > eps)
+
+def _greedy_bipartite_match(sim):
+    
+    idx = torch.argmax(sim, dim=0)  # [N]
+    # use idx to select one element from each column
+    B, N = sim.shape
+    # selected
+    matches = sim[idx, torch.arange(N, device=sim.device)]  # [N]
+    return (1 - matches).mean()
+
+def _repulsion_loss(norm_feats):
+    # norm_feats: [M, D], already L2-normalized
+    # Penalize high cosine similarity among different slots
+    m = norm_feats.size(0)
+    if m <= 1:
+        return norm_feats.new_zeros(())
+    gram = norm_feats @ norm_feats.T  # [M, M], diag=1
+    # take off-diagonals
+    off_mask = ~torch.eye(m, dtype=torch.bool, device=norm_feats.device)
+    off_vals = gram[off_mask]
+    # Hinge on similarity above margin
+    return F.relu(off_vals).mean()
+
+def match_and_contrast(
+    A_tuple, B_tuple,
+    weight_pull=1.0,
+    weight_repulsion=0.5,
+):
+    """
+    A: [B, Na, D]
+    B: [B, Nb, D]
+    """
+    A = A_tuple[0]
+    B = B_tuple[0]
+    assert A.dim() == 3 and B.dim() == 3 and A.size(0) == B.size(0) and A.size(2) == B.size(2)
+    Bsz, Na, D = A.shape
+
+    losses = []
+    a_mask = A_tuple[1]
+    b_mask = B_tuple[1]
+    
+    for i in range(Bsz):
+        a_active_mask = a_mask[i]  # [Na]
+        b_active_mask = b_mask[i]  # [Nb]
+
+        a_idx_all = torch.nonzero(a_active_mask, as_tuple=False).squeeze(1)  # [ma]
+        b_idx_all = torch.nonzero(b_active_mask, as_tuple=False).squeeze(1)  # [mb]
+
+        A_i = A[i, a_idx_all]  # [ma, D]
+        B_i = B[i, b_idx_all]  # [mb, D]
+
+        # Normalize for cosine similarity
+        A_i_n = F.normalize(A_i, dim=-1)
+        B_i_n = F.normalize(B_i, dim=-1)
+
+        # Similarity matrix
+        sim = A_i_n @ B_i_n.T  # [ma, mb], cosine similarity
+
+        # Greedy 1-to-1 matching to pick exactly mb pairs (since act_a >= act_b)
+        loss_pull = _greedy_bipartite_match(sim)
+
+        # Intra-set repulsion among active slots (optional but often helpful)
+        loss_rep_a = _repulsion_loss(A_i_n)
+        loss_rep_b = _repulsion_loss(B_i_n)
+
+        losses.append(weight_pull*loss_pull + weight_repulsion*loss_rep_a + weight_repulsion*loss_rep_b)
+    
+    return  torch.stack(losses).mean()
+
+def ada_sga_loss(slots_m, slots_u1, slots_u2):
+    losses1 = []
+    losses2 = []
+    for u1 in slots_u1:
+        losses1.append(match_and_contrast(slots_m, u1))
+    for u2 in slots_u2:
+        losses2.append(match_and_contrast(slots_m, u2))
+    loss = (torch.stack(losses1).mean() + torch.stack(losses2).mean())/2
+    return loss
