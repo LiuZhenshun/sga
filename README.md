@@ -8,7 +8,7 @@ Here is the official PyTorch implementation of SGA proposed in ''*Slot-Guided Al
 ## Method Introduction
 Pipeline of our SGA framework:
 <div  align="center">    
-<img src="demo/Framework.PNG" width = "80%" />
+<img src="demo/Framework.png" width = "80%" />
 </div>
 
 
